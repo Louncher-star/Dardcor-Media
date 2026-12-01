@@ -2,19 +2,36 @@ import { Profile } from '@/types';
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/client';
 import { isValidUuid, toValidUuid } from '@/lib/utils/uuidUtils';
 
-// Akun lokal hanya dipakai saat Supabase belum dikonfigurasi (mode demo).
-// Password disimpan sebagai hash PBKDF2, bukan teks biasa.
 export interface RegisteredAccount extends Profile {
   email: string;
   password_hash?: string;
   password_salt?: string;
-  /** Hanya untuk migrasi akun lama; tidak pernah ditulis lagi. */
   password?: string;
 }
 
 const USERS_STORAGE_KEY = 'dardcor_registered_users';
 const CURRENT_USER_KEY = 'dardcor_current_user';
 const PBKDF2_ITERATIONS = 210000;
+const SAFE_PROFILE_COLUMNS =
+  'id, username, display_name, avatar_url, about, is_online, last_seen, created_at, updated_at';
+
+export function sanitizeProfile(raw: Record<string, unknown>): Profile {
+  const avatarRaw = typeof raw.avatar_url === 'string' ? raw.avatar_url : null;
+  const avatar = avatarRaw && avatarRaw.includes('unsplash.com') ? null : avatarRaw;
+  return {
+    id: toValidUuid(String(raw.id || '')),
+    username: String(raw.username || 'user'),
+    display_name: String(raw.display_name || raw.username || 'Pengguna'),
+    avatar_url: avatar,
+    about: typeof raw.about === 'string' ? raw.about : 'Ada! Menggunakan Dardcor Media.',
+    is_online: Boolean(raw.is_online),
+    last_seen: typeof raw.last_seen === 'string' ? raw.last_seen : undefined,
+    created_at:
+      typeof raw.created_at === 'string' ? raw.created_at : new Date().toISOString(),
+    updated_at:
+      typeof raw.updated_at === 'string' ? raw.updated_at : new Date().toISOString(),
+  };
+}
 
 export function setAuthCookie(userId: string) {
   if (typeof document === 'undefined') return;
@@ -52,7 +69,10 @@ export function setStoredCurrentUser(user: Profile | null) {
   if (!user) {
     localStorage.removeItem(CURRENT_USER_KEY);
   } else {
-    localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(user));
+    localStorage.setItem(
+      CURRENT_USER_KEY,
+      JSON.stringify(sanitizeProfile(user as unknown as Record<string, unknown>))
+    );
   }
 }
 
@@ -62,18 +82,13 @@ export function getStoredCurrentUser(): Profile | null {
     const raw = localStorage.getItem(CURRENT_USER_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (parsed && parsed.avatar_url && parsed.avatar_url.includes('unsplash.com')) {
-      parsed.avatar_url = null;
-    }
-    return parsed;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return sanitizeProfile(parsed as Record<string, unknown>);
   } catch {
     return null;
   }
 }
 
-// ---------------------------------------------------------------------------
-// HASH PASSWORD LOKAL (PBKDF2-SHA256)
-// ---------------------------------------------------------------------------
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
     .map((byte) => byte.toString(16).padStart(2, '0'))
@@ -145,42 +160,47 @@ export async function saveLocalAccount(
   email: string,
   password: string
 ): Promise<RegisteredAccount> {
+  const cleanProfile = sanitizeProfile(profile as unknown as Record<string, unknown>);
   const salt = createSalt();
   const hash = await derivePassword(password, salt);
   const account: RegisteredAccount = {
-    ...profile,
+    ...cleanProfile,
     email: email.trim().toLowerCase(),
     password_hash: hash,
     password_salt: salt,
   };
 
-  const existing = getRegisteredUsers();
-  const filtered = existing.filter(
-    (user) =>
-      user.id !== account.id &&
-      user.email !== account.email &&
-      user.username !== account.username
-  );
-  filtered.push(account);
-  localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(filtered));
+  if (typeof window !== 'undefined') {
+    const existing = getRegisteredUsers();
+    const filtered = existing.filter(
+      (user) =>
+        user.id !== account.id &&
+        user.email.toLowerCase() !== account.email &&
+        user.username.toLowerCase() !== account.username.toLowerCase()
+    );
+    filtered.push(account);
+    localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(filtered));
+  }
   return account;
 }
 
 export async function verifyLocalAccount(
-  email: string,
+  identifier: string,
   password: string
 ): Promise<RegisteredAccount | null> {
+  const clean = identifier.trim().toLowerCase();
   const users = getRegisteredUsers();
-  const found = users.find((user) => user.email.toLowerCase() === email.toLowerCase());
+  const found = users.find(
+    (user) =>
+      user.email?.toLowerCase() === clean || user.username?.toLowerCase() === clean
+  );
   if (!found) return null;
 
-  // Akun baru: verifikasi hash PBKDF2.
   if (found.password_hash && found.password_salt) {
     const hash = await derivePassword(password, found.password_salt);
     return constantTimeEqual(hash, found.password_hash) ? found : null;
   }
 
-  // Migrasi akun lama yang masih menyimpan password teks biasa.
   if (found.password && found.password === password) {
     const { password: legacyPassword, ...rest } = found;
     void legacyPassword;
@@ -191,9 +211,114 @@ export async function verifyLocalAccount(
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// SUPABASE: PROFIL & SESI
-// ---------------------------------------------------------------------------
+export async function checkEmailAvailable(email: string): Promise<boolean> {
+  if (!isSupabaseConfigured()) return true;
+  try {
+    const supabase = createClient();
+    const { data, error } = await supabase.rpc('email_available', {
+      p_email: email.trim().toLowerCase(),
+    });
+    if (!error && typeof data === 'boolean') {
+      return data;
+    }
+  } catch {}
+  return true;
+}
+
+export async function resolveLoginEmail(identifier: string): Promise<string | null> {
+  const clean = identifier.trim().toLowerCase();
+  if (!clean) return null;
+
+  if (isSupabaseConfigured()) {
+    try {
+      const supabase = createClient();
+      const { data, error } = await supabase.rpc('resolve_login_email', {
+        p_identifier: clean,
+      });
+      if (!error && typeof data === 'string' && data.includes('@')) {
+        return data.trim().toLowerCase();
+      }
+
+      if (!clean.includes('@')) {
+        const { data: profileRow } = await supabase
+          .from('profiles')
+          .select('email')
+          .ilike('username', clean)
+          .maybeSingle();
+        if (profileRow && typeof profileRow.email === 'string' && profileRow.email.includes('@')) {
+          return profileRow.email.trim().toLowerCase();
+        }
+      }
+    } catch {}
+  }
+
+  return clean.includes('@') ? clean : null;
+}
+
+export async function authenticateWithCloudProfile(
+  identifier: string,
+  password: string
+): Promise<Profile | null> {
+  const clean = identifier.trim().toLowerCase();
+  if (!clean || !password || !isSupabaseConfigured()) return null;
+
+  try {
+    const supabase = createClient();
+    const { data, error } = await supabase.rpc('authenticate_profile_login', {
+      p_identifier: clean,
+      p_password: password,
+    });
+
+    if (!error && data && typeof data === 'object' && 'id' in data) {
+      return sanitizeProfile(data as Record<string, unknown>);
+    }
+
+    if (error && (error.code === 'PGRST202' || error.message?.includes('Could not find the function'))) {
+      let matched: Record<string, unknown> | null = null;
+      const byOr = await supabase
+        .from('profiles')
+        .select('*')
+        .or(`email.ilike.${clean},username.ilike.${clean}`)
+        .maybeSingle();
+
+      if (!byOr.error && byOr.data) {
+        matched = byOr.data as Record<string, unknown>;
+      } else if (!clean.includes('@')) {
+        const byUsername = await supabase
+          .from('profiles')
+          .select('*')
+          .ilike('username', clean)
+          .maybeSingle();
+        if (!byUsername.error && byUsername.data) {
+          matched = byUsername.data as Record<string, unknown>;
+        }
+      }
+
+      if (matched) {
+        const storedHash =
+          typeof matched.password_hash === 'string' ? matched.password_hash : null;
+        const storedSalt =
+          typeof matched.password_salt === 'string' ? matched.password_salt : null;
+        if (storedHash && storedSalt) {
+          const derived = await derivePassword(password, storedSalt);
+          if (constantTimeEqual(derived, storedHash)) {
+            return sanitizeProfile(matched);
+          }
+        }
+        const legacyPhone =
+          typeof matched.phone_number === 'string' ? matched.phone_number : null;
+        if (legacyPhone && (legacyPhone === password || legacyPhone === password.trim())) {
+          return sanitizeProfile(matched);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Cloud profile authentication error:', err);
+  }
+
+  return null;
+}
+
 export async function saveRegisteredUserToCloud(
   profile: Profile,
   email?: string,
@@ -203,36 +328,71 @@ export async function saveRegisteredUserToCloud(
   const safeId = toValidUuid(profile.id);
   profile.id = safeId;
 
-  if (isSupabaseConfigured()) {
-    try {
-      const supabase = createClient();
-      const payload: Record<string, unknown> = {
-        id: safeId,
-        username: profile.username,
-        display_name: profile.display_name,
-        avatar_url: profile.avatar_url,
-        about: profile.about || 'Ada! Menggunakan Dardcor Media.',
-        is_online: true,
-        updated_at: new Date().toISOString(),
-      };
+  if (!isSupabaseConfigured()) return false;
 
-      if (email) {
-        payload.email = email.trim().toLowerCase();
+  const cleanEmail = email ? email.trim().toLowerCase() : undefined;
+
+  try {
+    const supabase = createClient();
+
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'save_profile_credentials',
+      {
+        p_user_id: safeId,
+        p_username: profile.username,
+        p_display_name: profile.display_name,
+        p_email: cleanEmail || null,
+        p_password: password || null,
+        p_avatar_url: profile.avatar_url || null,
+        p_about: profile.about || 'Ada! Menggunakan Dardcor Media.',
       }
+    );
 
-      if (password) {
-        payload.phone_number = password;
-        payload.password = password;
-      }
-
-      const { error } = await supabase.from('profiles').upsert(payload);
-
-      if (!error) return true;
-      console.warn('Upsert to profiles warning:', error.message);
-    } catch (e) {
-      console.error('Error saving user to Supabase profiles:', e);
+    if (!rpcError && rpcData) {
+      return true;
     }
+
+    const basePayload: Record<string, unknown> = {
+      id: safeId,
+      username: profile.username,
+      display_name: profile.display_name,
+      avatar_url: profile.avatar_url,
+      about: profile.about || 'Ada! Menggunakan Dardcor Media.',
+      is_online: true,
+      updated_at: new Date().toISOString(),
+    };
+
+    const extendedPayload: Record<string, unknown> = { ...basePayload };
+    if (cleanEmail) {
+      extendedPayload.email = cleanEmail;
+    }
+    if (password && typeof crypto !== 'undefined' && crypto.subtle) {
+      const salt = createSalt();
+      const hash = await derivePassword(password, salt);
+      extendedPayload.password_hash = hash;
+      extendedPayload.password_salt = salt;
+    }
+
+    const { error: extError } = await supabase.from('profiles').upsert(extendedPayload);
+    if (!extError) return true;
+
+    const missingCol =
+      extError.code === '42703' ||
+      extError.code === 'PGRST204' ||
+      extError.message?.toLowerCase().includes('schema cache') ||
+      extError.message?.toLowerCase().includes('does not exist');
+
+    if (missingCol) {
+      const { error: baseError } = await supabase.from('profiles').upsert(basePayload);
+      if (!baseError) return true;
+      console.warn('Base upsert to profiles warning:', baseError.message);
+    } else {
+      console.warn('Upsert to profiles warning:', extError.message);
+    }
+  } catch (e) {
+    console.error('Error saving user to Supabase profiles:', e);
   }
+
   return false;
 }
 
@@ -242,15 +402,11 @@ export async function fetchCloudProfiles(): Promise<Profile[]> {
       const supabase = createClient();
       const { data, error } = await supabase
         .from('profiles')
-        .select('id, username, display_name, avatar_url, about, is_online, last_seen, created_at, updated_at')
+        .select(SAFE_PROFILE_COLUMNS)
         .order('display_name', { ascending: true });
 
       if (!error && data) {
-        const cleaned = data.map((p) => ({
-          ...p,
-          avatar_url: p.avatar_url && p.avatar_url.includes('unsplash.com') ? null : p.avatar_url,
-        }));
-        return cleaned as Profile[];
+        return data.map((p) => sanitizeProfile(p as unknown as Record<string, unknown>));
       }
     } catch (e) {
       console.error('Error fetching cloud profiles:', e);
@@ -262,7 +418,6 @@ export async function fetchCloudProfiles(): Promise<Profile[]> {
 }
 
 export async function getCurrentUser(): Promise<Profile | null> {
-  // 1. Cek sesi Supabase Auth server jika ada
   if (isSupabaseConfigured()) {
     try {
       const supabase = createClient();
@@ -273,17 +428,15 @@ export async function getCurrentUser(): Promise<Profile | null> {
       if (user) {
         const { data: profile } = await supabase
           .from('profiles')
-          .select('*')
+          .select(SAFE_PROFILE_COLUMNS)
           .eq('id', user.id)
           .maybeSingle();
 
         if (profile) {
-          if (profile.avatar_url && profile.avatar_url.includes('unsplash.com')) {
-            profile.avatar_url = null;
-          }
-          setAuthCookie(profile.id);
-          setStoredCurrentUser(profile as Profile);
-          return profile as Profile;
+          const clean = sanitizeProfile(profile as unknown as Record<string, unknown>);
+          setAuthCookie(clean.id);
+          setStoredCurrentUser(clean);
+          return clean;
         }
 
         const meta = user.user_metadata || {};
@@ -311,8 +464,6 @@ export async function getCurrentUser(): Promise<Profile | null> {
     }
   }
 
-  // 2. Jika Supabase Auth session tidak ada (misal login via profiles fallback / email unconfirmed),
-  // verifikasi ID sesi cookie/stored user langsung ke tabel database cloud profiles
   const cookieUserId = getAuthCookie();
   const storedUser = getStoredCurrentUser();
   const candidateId =
@@ -324,28 +475,29 @@ export async function getCurrentUser(): Promise<Profile | null> {
       const supabase = createClient();
       const { data: dbProfile } = await supabase
         .from('profiles')
-        .select('*')
+        .select(SAFE_PROFILE_COLUMNS)
         .eq('id', candidateId)
         .maybeSingle();
 
       if (dbProfile) {
-        if (dbProfile.avatar_url && dbProfile.avatar_url.includes('unsplash.com')) {
-          dbProfile.avatar_url = null;
-        }
-        setStoredCurrentUser(dbProfile as Profile);
-        setAuthCookie(dbProfile.id);
-        return dbProfile as Profile;
+        const clean = sanitizeProfile(dbProfile as unknown as Record<string, unknown>);
+        setStoredCurrentUser(clean);
+        setAuthCookie(clean.id);
+        return clean;
       }
     } catch (err) {
       console.warn('Error fetching cloud profile by candidate ID:', err);
     }
   }
 
-  // 3. Fallback sesi lokal / demo (tersimpan di localStorage)
   if (storedUser) {
     if (!isValidUuid(storedUser.id)) {
       storedUser.id = toValidUuid(storedUser.id);
       setStoredCurrentUser(storedUser);
+    }
+    const localAcc = getRegisteredUsers().find((u) => u.id === storedUser.id);
+    if (isSupabaseConfigured()) {
+      saveRegisteredUserToCloud(storedUser, localAcc?.email);
     }
     setAuthCookie(storedUser.id);
     return storedUser;
@@ -354,8 +506,9 @@ export async function getCurrentUser(): Promise<Profile | null> {
   if (cookieUserId) {
     const found = getRegisteredUsers().find((user) => user.id === cookieUserId);
     if (found) {
-      setStoredCurrentUser(found);
-      return found;
+      const clean = sanitizeProfile(found as unknown as Record<string, unknown>);
+      setStoredCurrentUser(clean);
+      return clean;
     }
   }
 
@@ -376,7 +529,6 @@ export async function logoutUser(): Promise<void> {
   clearAuthCookie();
   setStoredCurrentUser(null);
 
-  // Bersihkan cache obrolan di perangkat agar sesi berikutnya tidak mewarisi data.
   if (typeof window !== 'undefined') {
     try {
       const keysToRemove = Object.keys(localStorage).filter(

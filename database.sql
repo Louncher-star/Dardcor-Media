@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS public.profiles (
     about TEXT DEFAULT 'Ada! Menggunakan Dardcor Media.',
     phone_number TEXT,
     email TEXT,
+    password_hash TEXT,
+    password_salt TEXT,
     is_online BOOLEAN DEFAULT false,
     last_seen TIMESTAMPTZ DEFAULT timezone('utc'::text, now()),
     created_at TIMESTAMPTZ DEFAULT timezone('utc'::text, now()) NOT NULL,
@@ -35,9 +37,13 @@ CREATE TABLE IF NOT EXISTS public.profiles (
 
 ALTER TABLE public.profiles DROP CONSTRAINT IF EXISTS profiles_id_fkey;
 ALTER TABLE public.profiles DROP COLUMN IF EXISTS password;
-ALTER TABLE public.profiles DROP COLUMN IF EXISTS email;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS password_hash TEXT;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS password_salt TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_profiles_username ON public.profiles(username);
+CREATE INDEX IF NOT EXISTS idx_profiles_username_lower ON public.profiles(lower(username));
+CREATE INDEX IF NOT EXISTS idx_profiles_email_lower ON public.profiles(lower(email));
 CREATE INDEX IF NOT EXISTS idx_profiles_display_name ON public.profiles(display_name);
 
 CREATE TABLE IF NOT EXISTS public.chats (
@@ -234,32 +240,46 @@ DECLARE
     default_username TEXT;
     clean_username TEXT;
 BEGIN
-    default_name := COALESCE(new.raw_user_meta_data->>'display_name', split_part(new.email, '@', 1));
+    default_name := COALESCE(NULLIF(new.raw_user_meta_data->>'display_name', ''), split_part(new.email, '@', 1), 'Pengguna');
     clean_username := lower(regexp_replace(COALESCE(new.raw_user_meta_data->>'username', split_part(new.email, '@', 1)), '[^a-zA-Z0-9_]', '', 'g'));
-    
-    IF EXISTS (SELECT 1 FROM public.profiles WHERE username = clean_username) THEN
+
+    IF clean_username IS NULL OR length(clean_username) < 3 THEN
+        clean_username := 'user_' || substr(new.id::text, 1, 8);
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM public.profiles WHERE lower(username) = clean_username AND id <> new.id) THEN
         default_username := clean_username || '_' || substr(new.id::text, 1, 4);
     ELSE
         default_username := clean_username;
     END IF;
 
-    INSERT INTO public.profiles (id, username, display_name, avatar_url, about)
+    INSERT INTO public.profiles (id, username, display_name, email, avatar_url, about)
     VALUES (
         new.id,
         default_username,
         default_name,
-        COALESCE(new.raw_user_meta_data->>'avatar_url', 'https://api.dicebear.com/7.x/bottts/svg?seed=' || new.id::text),
-        COALESCE(new.raw_user_meta_data->>'about', 'Ada! Menggunakan Dardcor Media.')
+        lower(trim(new.email)),
+        NULLIF(new.raw_user_meta_data->>'avatar_url', ''),
+        COALESCE(NULLIF(new.raw_user_meta_data->>'about', ''), 'Ada! Menggunakan Dardcor Media.')
     )
     ON CONFLICT (id) DO UPDATE
     SET display_name = EXCLUDED.display_name,
+        email = COALESCE(EXCLUDED.email, public.profiles.email),
         avatar_url = COALESCE(EXCLUDED.avatar_url, public.profiles.avatar_url);
+
+    BEGIN
+        UPDATE auth.users
+        SET email_confirmed_at = COALESCE(email_confirmed_at, now())
+        WHERE id = new.id AND email_confirmed_at IS NULL;
+    EXCEPTION WHEN OTHERS THEN
+        NULL;
+    END;
 
     RETURN NEW;
 EXCEPTION WHEN OTHERS THEN
     RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions;
 
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
 CREATE TRIGGER on_auth_user_created
@@ -366,12 +386,344 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
     SELECT NOT EXISTS (
-        SELECT 1 FROM public.profiles WHERE lower(username) = lower(p_username)
+        SELECT 1 FROM public.profiles WHERE lower(username) = lower(trim(p_username))
     );
 $$;
 
 REVOKE ALL ON FUNCTION public.username_available(TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.username_available(TEXT) TO anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.email_available(p_email TEXT)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_email TEXT := lower(trim(p_email));
+    v_exists BOOLEAN := false;
+BEGIN
+    IF EXISTS (SELECT 1 FROM public.profiles WHERE lower(email) = v_email) THEN
+        RETURN false;
+    END IF;
+
+    BEGIN
+        SELECT EXISTS (SELECT 1 FROM auth.users WHERE lower(email) = v_email) INTO v_exists;
+    EXCEPTION WHEN OTHERS THEN
+        v_exists := false;
+    END;
+
+    RETURN NOT v_exists;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.email_available(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.email_available(TEXT) TO anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.resolve_login_email(p_identifier TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_ident TEXT := lower(trim(p_identifier));
+    v_email TEXT;
+BEGIN
+    IF v_ident IS NULL OR v_ident = '' THEN
+        RETURN NULL;
+    END IF;
+
+    SELECT lower(p.email) INTO v_email
+    FROM public.profiles p
+    WHERE lower(p.email) = v_ident OR lower(p.username) = v_ident
+    LIMIT 1;
+
+    IF v_email IS NOT NULL AND v_email <> '' THEN
+        RETURN v_email;
+    END IF;
+
+    BEGIN
+        SELECT lower(u.email) INTO v_email
+        FROM public.profiles p
+        JOIN auth.users u ON u.id = p.id
+        WHERE lower(p.username) = v_ident
+        LIMIT 1;
+
+        IF v_email IS NOT NULL AND v_email <> '' THEN
+            RETURN v_email;
+        END IF;
+
+        SELECT lower(u.email) INTO v_email
+        FROM auth.users u
+        WHERE lower(u.email) = v_ident
+           OR lower(COALESCE(u.raw_user_meta_data->>'username', '')) = v_ident
+        LIMIT 1;
+    EXCEPTION WHEN OTHERS THEN
+        NULL;
+    END;
+
+    RETURN v_email;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.resolve_login_email(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.resolve_login_email(TEXT) TO anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.save_profile_credentials(
+    p_user_id UUID,
+    p_username TEXT,
+    p_display_name TEXT,
+    p_email TEXT,
+    p_password TEXT DEFAULT NULL,
+    p_avatar_url TEXT DEFAULT NULL,
+    p_about TEXT DEFAULT 'Ada! Menggunakan Dardcor Media.'
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_email TEXT := NULLIF(lower(trim(COALESCE(p_email, ''))), '');
+    v_username TEXT := lower(regexp_replace(trim(COALESCE(p_username, '')), '[^a-zA-Z0-9_]', '', 'g'));
+    v_hash TEXT;
+    v_result JSONB;
+BEGIN
+    IF v_username IS NULL OR length(v_username) < 3 THEN
+        v_username := 'user_' || substr(p_user_id::text, 1, 8);
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM public.profiles WHERE lower(username) = v_username AND id <> p_user_id) THEN
+        v_username := v_username || '_' || substr(p_user_id::text, 1, 4);
+    END IF;
+
+    IF p_password IS NOT NULL AND length(p_password) > 0 THEN
+        v_hash := crypt(p_password, gen_salt('bf'));
+    END IF;
+
+    INSERT INTO public.profiles (
+        id,
+        username,
+        display_name,
+        email,
+        avatar_url,
+        about,
+        password_hash,
+        is_online,
+        updated_at
+    )
+    VALUES (
+        p_user_id,
+        v_username,
+        COALESCE(NULLIF(trim(p_display_name), ''), v_username),
+        v_email,
+        p_avatar_url,
+        COALESCE(NULLIF(trim(p_about), ''), 'Ada! Menggunakan Dardcor Media.'),
+        v_hash,
+        true,
+        timezone('utc'::text, now())
+    )
+    ON CONFLICT (id) DO UPDATE
+    SET username = COALESCE(NULLIF(public.profiles.username, ''), EXCLUDED.username),
+        display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), public.profiles.display_name),
+        email = COALESCE(EXCLUDED.email, public.profiles.email),
+        avatar_url = COALESCE(EXCLUDED.avatar_url, public.profiles.avatar_url),
+        about = COALESCE(EXCLUDED.about, public.profiles.about),
+        password_hash = COALESCE(EXCLUDED.password_hash, public.profiles.password_hash),
+        is_online = true,
+        updated_at = timezone('utc'::text, now());
+
+    BEGIN
+        UPDATE auth.users
+        SET email_confirmed_at = COALESCE(email_confirmed_at, now())
+        WHERE id = p_user_id AND email_confirmed_at IS NULL;
+    EXCEPTION WHEN OTHERS THEN
+        NULL;
+    END;
+
+    SELECT jsonb_build_object(
+        'id', p.id,
+        'username', p.username,
+        'display_name', p.display_name,
+        'avatar_url', p.avatar_url,
+        'about', p.about,
+        'is_online', p.is_online,
+        'last_seen', p.last_seen,
+        'created_at', p.created_at,
+        'updated_at', p.updated_at
+    )
+    INTO v_result
+    FROM public.profiles p
+    WHERE p.id = p_user_id;
+
+    RETURN v_result;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.save_profile_credentials(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.save_profile_credentials(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.authenticate_profile_login(p_identifier TEXT, p_password TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+    v_ident TEXT := lower(trim(COALESCE(p_identifier, '')));
+    v_prof_id UUID;
+    v_prof_email TEXT;
+    v_prof_phone TEXT;
+    v_prof_hash TEXT;
+    v_auth_id UUID;
+    v_auth_email TEXT;
+    v_auth_enc_pass TEXT;
+    v_auth_meta JSONB;
+    v_valid BOOLEAN := false;
+    v_matched_legacy_phone BOOLEAN := false;
+    v_clean_username TEXT;
+    v_result JSONB;
+BEGIN
+    IF v_ident = '' OR p_password IS NULL OR p_password = '' THEN
+        RETURN NULL;
+    END IF;
+
+    SELECT p.id, p.email, p.phone_number, p.password_hash
+    INTO v_prof_id, v_prof_email, v_prof_phone, v_prof_hash
+    FROM public.profiles p
+    WHERE lower(COALESCE(p.email, '')) = v_ident
+       OR lower(p.username) = v_ident
+    LIMIT 1;
+
+    BEGIN
+        IF v_prof_id IS NOT NULL THEN
+            SELECT u.id, u.email, u.encrypted_password, u.raw_user_meta_data
+            INTO v_auth_id, v_auth_email, v_auth_enc_pass, v_auth_meta
+            FROM auth.users u
+            WHERE u.id = v_prof_id
+            LIMIT 1;
+        ELSE
+            SELECT u.id, u.email, u.encrypted_password, u.raw_user_meta_data
+            INTO v_auth_id, v_auth_email, v_auth_enc_pass, v_auth_meta
+            FROM auth.users u
+            WHERE lower(COALESCE(u.email, '')) = v_ident
+               OR lower(COALESCE(u.raw_user_meta_data->>'username', '')) = v_ident
+            LIMIT 1;
+
+            IF v_auth_id IS NOT NULL THEN
+                SELECT p.id, p.email, p.phone_number, p.password_hash
+                INTO v_prof_id, v_prof_email, v_prof_phone, v_prof_hash
+                FROM public.profiles p
+                WHERE p.id = v_auth_id
+                LIMIT 1;
+            END IF;
+        END IF;
+    EXCEPTION WHEN OTHERS THEN
+        v_auth_id := NULL;
+        v_auth_email := NULL;
+        v_auth_enc_pass := NULL;
+        v_auth_meta := NULL;
+    END;
+
+    IF v_prof_id IS NOT NULL THEN
+        IF v_prof_hash IS NOT NULL AND v_prof_hash LIKE '$2%' THEN
+            IF crypt(p_password, v_prof_hash) = v_prof_hash THEN
+                v_valid := true;
+            END IF;
+        END IF;
+
+        IF NOT v_valid AND v_prof_phone IS NOT NULL AND (v_prof_phone = p_password OR v_prof_phone = trim(p_password)) THEN
+            v_valid := true;
+            v_matched_legacy_phone := true;
+        END IF;
+    END IF;
+
+    IF NOT v_valid AND v_auth_id IS NOT NULL AND v_auth_enc_pass IS NOT NULL AND v_auth_enc_pass LIKE '$2%' THEN
+        IF crypt(p_password, v_auth_enc_pass) = v_auth_enc_pass THEN
+            v_valid := true;
+        END IF;
+    END IF;
+
+    IF NOT v_valid THEN
+        RETURN NULL;
+    END IF;
+
+    IF v_prof_id IS NULL AND v_auth_id IS NOT NULL THEN
+        v_clean_username := lower(regexp_replace(COALESCE(v_auth_meta->>'username', split_part(v_auth_email, '@', 1)), '[^a-zA-Z0-9_]', '', 'g'));
+        IF v_clean_username IS NULL OR length(v_clean_username) < 3 THEN
+            v_clean_username := 'user_' || substr(v_auth_id::text, 1, 8);
+        END IF;
+        IF EXISTS (SELECT 1 FROM public.profiles WHERE lower(username) = v_clean_username AND id <> v_auth_id) THEN
+            v_clean_username := v_clean_username || '_' || substr(v_auth_id::text, 1, 4);
+        END IF;
+
+        INSERT INTO public.profiles (id, username, display_name, email, avatar_url, about, password_hash, is_online, updated_at)
+        VALUES (
+            v_auth_id,
+            v_clean_username,
+            COALESCE(NULLIF(v_auth_meta->>'display_name', ''), split_part(v_auth_email, '@', 1), 'Pengguna'),
+            lower(trim(v_auth_email)),
+            NULLIF(v_auth_meta->>'avatar_url', ''),
+            COALESCE(NULLIF(v_auth_meta->>'about', ''), 'Ada! Menggunakan Dardcor Media.'),
+            crypt(p_password, gen_salt('bf')),
+            true,
+            timezone('utc'::text, now())
+        )
+        ON CONFLICT (id) DO UPDATE
+        SET email = COALESCE(public.profiles.email, EXCLUDED.email),
+            password_hash = COALESCE(public.profiles.password_hash, EXCLUDED.password_hash),
+            is_online = true,
+            updated_at = timezone('utc'::text, now());
+
+        v_prof_id := v_auth_id;
+    ELSE
+        UPDATE public.profiles
+        SET email = COALESCE(public.profiles.email, lower(trim(v_auth_email))),
+            password_hash = CASE
+                WHEN public.profiles.password_hash IS NULL OR public.profiles.password_hash NOT LIKE '$2%'
+                THEN crypt(p_password, gen_salt('bf'))
+                ELSE public.profiles.password_hash
+            END,
+            phone_number = CASE WHEN v_matched_legacy_phone THEN NULL ELSE public.profiles.phone_number END,
+            is_online = true,
+            updated_at = timezone('utc'::text, now())
+        WHERE id = v_prof_id;
+    END IF;
+
+    SELECT jsonb_build_object(
+        'id', p.id,
+        'username', p.username,
+        'display_name', p.display_name,
+        'avatar_url', p.avatar_url,
+        'about', p.about,
+        'is_online', p.is_online,
+        'last_seen', p.last_seen,
+        'created_at', p.created_at,
+        'updated_at', p.updated_at
+    )
+    INTO v_result
+    FROM public.profiles p
+    WHERE p.id = v_prof_id;
+
+    BEGIN
+        IF v_auth_id IS NOT NULL THEN
+            UPDATE auth.users
+            SET email_confirmed_at = COALESCE(email_confirmed_at, now())
+            WHERE id = v_auth_id AND email_confirmed_at IS NULL;
+        END IF;
+    EXCEPTION WHEN OTHERS THEN
+        NULL;
+    END;
+
+    RETURN v_result;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.authenticate_profile_login(TEXT, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.authenticate_profile_login(TEXT, TEXT) TO anon, authenticated;
 
 CREATE OR REPLACE FUNCTION public.get_or_create_direct_chat(p_user1 UUID, p_user2 UUID)
 RETURNS UUID AS $$
@@ -697,5 +1049,49 @@ END $$;
 
 DO $$ BEGIN
     ALTER PUBLICATION supabase_realtime ADD TABLE public.status_views;
+EXCEPTION WHEN others THEN null;
+END $$;
+
+DO $$ BEGIN
+    UPDATE auth.users
+    SET email_confirmed_at = COALESCE(email_confirmed_at, now())
+    WHERE email_confirmed_at IS NULL;
+EXCEPTION WHEN others THEN null;
+END $$;
+
+DO $$ BEGIN
+    INSERT INTO public.profiles (id, username, display_name, email, avatar_url, about)
+    SELECT
+        u.id,
+        CASE
+            WHEN EXISTS (
+                SELECT 1 FROM public.profiles ep
+                WHERE lower(ep.username) = COALESCE(
+                    NULLIF(lower(regexp_replace(COALESCE(u.raw_user_meta_data->>'username', split_part(u.email, '@', 1)), '[^a-zA-Z0-9_]', '', 'g')), ''),
+                    'user_' || substr(u.id::text, 1, 8)
+                )
+                AND ep.id <> u.id
+            )
+            THEN COALESCE(
+                NULLIF(lower(regexp_replace(COALESCE(u.raw_user_meta_data->>'username', split_part(u.email, '@', 1)), '[^a-zA-Z0-9_]', '', 'g')), ''),
+                'user'
+            ) || '_' || substr(u.id::text, 1, 4)
+            ELSE COALESCE(
+                NULLIF(lower(regexp_replace(COALESCE(u.raw_user_meta_data->>'username', split_part(u.email, '@', 1)), '[^a-zA-Z0-9_]', '', 'g')), ''),
+                'user_' || substr(u.id::text, 1, 8)
+            )
+        END,
+        COALESCE(NULLIF(u.raw_user_meta_data->>'display_name', ''), split_part(u.email, '@', 1), 'Pengguna'),
+        lower(trim(u.email)),
+        NULLIF(u.raw_user_meta_data->>'avatar_url', ''),
+        COALESCE(NULLIF(u.raw_user_meta_data->>'about', ''), 'Ada! Menggunakan Dardcor Media.')
+    FROM auth.users u
+    WHERE NOT EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = u.id)
+    ON CONFLICT DO NOTHING;
+
+    UPDATE public.profiles p
+    SET email = lower(trim(u.email))
+    FROM auth.users u
+    WHERE p.id = u.id AND (p.email IS NULL OR p.email = '');
 EXCEPTION WHEN others THEN null;
 END $$;

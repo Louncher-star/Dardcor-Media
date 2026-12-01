@@ -11,10 +11,10 @@ import { Profile } from '@/types';
 import {
   setAuthCookie,
   saveLocalAccount,
-  saveRegisteredUser,
   saveRegisteredUserToCloud,
   setStoredCurrentUser,
   getRegisteredUsers,
+  checkEmailAvailable,
 } from '@/lib/services/authService';
 import { toValidUuid } from '@/lib/utils/uuidUtils';
 import { isStrongPassword, normalizeUsername } from '@/lib/security/sanitize';
@@ -36,7 +36,7 @@ export function RegisterForm() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [about, setAbout] = useState('Ada! Menggunakan Dardcor Media.');
+  const [about] = useState('Ada! Menggunakan Dardcor Media.');
   const [selectedAvatar, setSelectedAvatar] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -48,6 +48,13 @@ export function RegisterForm() {
 
     const cleanEmail = email.trim().toLowerCase();
     const cleanUsername = normalizeUsername(username);
+    const cleanDisplayName = displayName.trim();
+
+    if (!cleanDisplayName) {
+      setErrorMessage('Nama tampilan tidak boleh kosong.');
+      setIsLoading(false);
+      return;
+    }
 
     if (!cleanUsername || cleanUsername.length < 3) {
       setErrorMessage('Username minimal 3 karakter (hanya huruf, angka, dan garis bawah).');
@@ -61,15 +68,12 @@ export function RegisterForm() {
       return;
     }
 
-    // Default ID berupa valid UUID untuk PostgreSQL
     let assignedId = toValidUuid();
 
-    // 1. Mode produksi: akun dibuat lewat Supabase Auth.
     if (isSupabaseConfigured()) {
       try {
         const supabase = createClient();
 
-        // Cek ketersediaan username lewat fungsi SECURITY DEFINER (tanpa membuka tabel profiles).
         const { data: usernameAvailable } = await supabase.rpc('username_available', {
           p_username: cleanUsername,
         });
@@ -80,12 +84,19 @@ export function RegisterForm() {
           return;
         }
 
+        const emailAvailable = await checkEmailAvailable(cleanEmail);
+        if (!emailAvailable) {
+          setErrorMessage('Email tersebut sudah terdaftar. Silakan masuk.');
+          setIsLoading(false);
+          return;
+        }
+
         const { data, error } = await supabase.auth.signUp({
           email: cleanEmail,
           password,
           options: {
             data: {
-              display_name: displayName.trim(),
+              display_name: cleanDisplayName,
               username: cleanUsername,
               avatar_url: selectedAvatar,
               about: about.trim() || 'Ada! Menggunakan Dardcor Media.',
@@ -93,7 +104,13 @@ export function RegisterForm() {
           },
         });
 
-        if (error) {
+        const isRateLimit =
+          error &&
+          (error.status === 429 ||
+            error.message?.toLowerCase().includes('rate limit') ||
+            error.code === 'over_email_send_rate_limit');
+
+        if (error && !isRateLimit) {
           const message = error.message?.toLowerCase().includes('already registered')
             ? 'Email tersebut sudah terdaftar. Silakan masuk.'
             : error.message;
@@ -109,7 +126,7 @@ export function RegisterForm() {
         const newProfile: Profile = {
           id: assignedId,
           username: cleanUsername,
-          display_name: displayName.trim(),
+          display_name: cleanDisplayName,
           avatar_url: selectedAvatar,
           about: about.trim() || 'Ada! Menggunakan Dardcor Media.',
           is_online: true,
@@ -117,10 +134,15 @@ export function RegisterForm() {
           updated_at: new Date().toISOString(),
         };
 
-        // Simpan profil ke cloud database
-        await saveRegisteredUserToCloud(newProfile, cleanEmail, password);
-        saveRegisteredUser({ ...newProfile, email: cleanEmail, password });
+        const cloudSaved = await saveRegisteredUserToCloud(newProfile, cleanEmail, password);
 
+        if (!cloudSaved && !data?.user?.id) {
+          setErrorMessage('Gagal menyimpan akun ke server. Periksa koneksi internet Anda lalu coba lagi.');
+          setIsLoading(false);
+          return;
+        }
+
+        await saveLocalAccount(newProfile, cleanEmail, password);
         setStoredCurrentUser(newProfile);
         setAuthCookie(newProfile.id);
         setUser(newProfile);
@@ -134,7 +156,6 @@ export function RegisterForm() {
       }
     }
 
-    // 2. Mode lokal/demo: password disimpan sebagai hash PBKDF2.
     const localUsers = getRegisteredUsers();
     if (localUsers.some((user) => user.email.toLowerCase() === cleanEmail)) {
       setErrorMessage('Email tersebut sudah terdaftar di perangkat ini. Silakan masuk.');
@@ -150,7 +171,7 @@ export function RegisterForm() {
     const newProfile: Profile = {
       id: assignedId,
       username: cleanUsername,
-      display_name: displayName.trim(),
+      display_name: cleanDisplayName,
       avatar_url: selectedAvatar,
       about: about.trim() || 'Ada! Menggunakan Dardcor Media.',
       is_online: true,
@@ -177,7 +198,6 @@ export function RegisterForm() {
           </div>
         )}
 
-        {/* Avatar Picker */}
         <div className="flex flex-col items-center justify-center pb-2">
           <div className="relative mb-2">
             <Avatar src={selectedAvatar} name={displayName || 'User'} size="xl" />
@@ -187,7 +207,6 @@ export function RegisterForm() {
           </div>
           <p className="text-xs text-purple-300/80 mb-2">Pilih Foto Profil Anda</p>
           <div className="flex gap-2">
-            {/* Opsi 1: Default WhatsApp (Kosong) */}
             <button
               type="button"
               onClick={() => setSelectedAvatar(null)}
@@ -211,7 +230,9 @@ export function RegisterForm() {
                 type="button"
                 onClick={() => setSelectedAvatar(preset)}
                 className={`relative w-8 h-8 rounded-full overflow-hidden border-2 transition ${
-                  selectedAvatar === preset ? 'border-[#8b5cf6] scale-110 shadow-md shadow-purple-500/40' : 'border-transparent opacity-70'
+                  selectedAvatar === preset
+                    ? 'border-[#8b5cf6] scale-110 shadow-md shadow-purple-500/40'
+                    : 'border-transparent opacity-70'
                 }`}
               >
                 <img src={preset} alt="preset" className="w-full h-full object-cover" />
@@ -225,7 +246,6 @@ export function RegisterForm() {
           </div>
         </div>
 
-        {/* Display Name */}
         <div>
           <label className="block text-xs font-semibold text-purple-300 mb-1 uppercase tracking-wider">
             Nama Tampilan
@@ -245,7 +265,6 @@ export function RegisterForm() {
           </div>
         </div>
 
-        {/* Username */}
         <div>
           <label className="block text-xs font-semibold text-purple-300 mb-1 uppercase tracking-wider">
             Username Unik (untuk pencarian teman)
@@ -265,7 +284,6 @@ export function RegisterForm() {
           </div>
         </div>
 
-        {/* Email */}
         <div>
           <label className="block text-xs font-semibold text-purple-300 mb-1 uppercase tracking-wider">
             Alamat Email
@@ -285,7 +303,6 @@ export function RegisterForm() {
           </div>
         </div>
 
-        {/* Password */}
         <div>
           <label className="block text-xs font-semibold text-purple-300 mb-1 uppercase tracking-wider">
             Kata Sandi
@@ -313,7 +330,6 @@ export function RegisterForm() {
           </div>
         </div>
 
-        {/* Submit Button */}
         <button
           type="submit"
           disabled={isLoading}

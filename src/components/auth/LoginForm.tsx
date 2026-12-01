@@ -1,7 +1,6 @@
 'use client';
 
 import { useState } from 'react';
-import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { Eye, EyeOff, Lock, Mail, ArrowRight } from 'lucide-react';
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/client';
@@ -11,121 +10,111 @@ import {
   setAuthCookie,
   verifyLocalAccount,
   setStoredCurrentUser,
-  saveRegisteredUser,
+  saveLocalAccount,
+  saveRegisteredUserToCloud,
+  resolveLoginEmail,
+  authenticateWithCloudProfile,
+  sanitizeProfile,
 } from '@/lib/services/authService';
 
 export function LoginForm() {
-  const router = useRouter();
   const { setUser } = useAuthStore();
 
-  const [email, setEmail] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const completeLogin = async (profile: Profile, emailForCache: string, rawPassword: string) => {
+    const cleanProfile = sanitizeProfile(profile as unknown as Record<string, unknown>);
+    setAuthCookie(cleanProfile.id);
+    setStoredCurrentUser(cleanProfile);
+    setUser(cleanProfile);
+    await saveLocalAccount(cleanProfile, emailForCache, rawPassword);
+    setIsLoading(false);
+    window.location.href = '/chat';
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsLoading(true);
     setErrorMessage(null);
 
-    const cleanEmail = email.trim().toLowerCase();
+    const cleanIdentifier = identifier.trim().toLowerCase();
 
-    // 1. Jika Supabase aktif, coba login via Supabase Auth
+    if (!cleanIdentifier || !password) {
+      setErrorMessage('Masukkan email/username dan kata sandi Anda.');
+      setIsLoading(false);
+      return;
+    }
+
     if (isSupabaseConfigured()) {
       try {
         const supabase = createClient();
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email: cleanEmail,
-          password,
-        });
+        const resolvedEmail = await resolveLoginEmail(cleanIdentifier);
 
-        if (!error && data?.user) {
-          let profile: Profile | null = null;
-          const { data: dbProfile } = await supabase
-            .from('profiles')
-            .select('*')
-            .eq('id', data.user.id)
-            .maybeSingle();
+        if (resolvedEmail) {
+          const { data, error } = await supabase.auth.signInWithPassword({
+            email: resolvedEmail,
+            password,
+          });
 
-          if (dbProfile) {
-            profile = dbProfile as Profile;
-          } else {
-            const meta = data.user.user_metadata || {};
-            profile = {
-              id: data.user.id,
-              username: meta.username || cleanEmail.split('@')[0],
-              display_name: meta.display_name || meta.username || 'Pengguna',
-              avatar_url:
-                meta.avatar_url && !meta.avatar_url.includes('unsplash.com')
-                  ? meta.avatar_url
-                  : null,
-              about: meta.about || 'Ada! Menggunakan Dardcor Media.',
-              is_online: true,
-              created_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-            };
+          if (!error && data?.user) {
+            let profile: Profile | null = null;
+            const { data: dbProfile } = await supabase
+              .from('profiles')
+              .select('id, username, display_name, avatar_url, about, is_online, last_seen, created_at, updated_at')
+              .eq('id', data.user.id)
+              .maybeSingle();
 
-            await supabase.from('profiles').upsert(profile);
-          }
+            if (dbProfile) {
+              profile = sanitizeProfile(dbProfile as unknown as Record<string, unknown>);
+            } else {
+              const meta = data.user.user_metadata || {};
+              profile = {
+                id: data.user.id,
+                username: meta.username || resolvedEmail.split('@')[0],
+                display_name: meta.display_name || meta.username || 'Pengguna',
+                avatar_url:
+                  meta.avatar_url && !meta.avatar_url.includes('unsplash.com')
+                    ? meta.avatar_url
+                    : null,
+                about: meta.about || 'Ada! Menggunakan Dardcor Media.',
+                is_online: true,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              };
+            }
 
-          setAuthCookie(profile.id);
-          setStoredCurrentUser(profile);
-          setUser(profile);
-          saveRegisteredUser({ ...profile, email: cleanEmail, password });
-
-          setIsLoading(false);
-          window.location.href = '/chat';
-          return;
-        }
-
-        // 1b. Fallback: Jika Supabase Auth mengembalikan error (misal email_not_confirmed atau rate limit),
-        // verifikasi kredensial langsung terhadap tabel public.profiles di database cloud
-        const { data: matchedProfile, error: profileErr } = await supabase
-          .from('profiles')
-          .select('*')
-          .or(`email.ilike.${cleanEmail},username.ilike.${cleanEmail}`)
-          .maybeSingle();
-
-        if (!profileErr && matchedProfile) {
-          const passValid =
-            matchedProfile.password === password ||
-            matchedProfile.phone_number === password ||
-            matchedProfile.password === password.trim() ||
-            matchedProfile.phone_number === password.trim();
-
-          if (passValid) {
-            const profile = matchedProfile as Profile;
-            setAuthCookie(profile.id);
-            setStoredCurrentUser(profile);
-            setUser(profile);
-            saveRegisteredUser({ ...profile, email: cleanEmail, password });
-
-            setIsLoading(false);
-            window.location.href = '/chat';
+            await saveRegisteredUserToCloud(profile, resolvedEmail, password);
+            await completeLogin(profile, resolvedEmail, password);
             return;
           }
+        }
+
+        const cloudProfile = await authenticateWithCloudProfile(cleanIdentifier, password);
+        if (cloudProfile) {
+          await completeLogin(cloudProfile, resolvedEmail || cleanIdentifier, password);
+          return;
         }
       } catch (err) {
         console.warn('Supabase login error, checking fallback:', err);
       }
     }
 
-    // 2. Mode lokal/demo: password diverifikasi terhadap hash PBKDF2.
-    const found = await verifyLocalAccount(cleanEmail, password);
-
+    const found = await verifyLocalAccount(cleanIdentifier, password);
     if (found) {
-      setAuthCookie(found.id);
-      setStoredCurrentUser(found);
-      setUser(found);
-      setIsLoading(false);
-      window.location.href = '/chat';
+      if (isSupabaseConfigured()) {
+        await saveRegisteredUserToCloud(found, found.email, password);
+      }
+      await completeLogin(found, found.email, password);
       return;
     }
 
     setErrorMessage(
-      'Akun tidak ditemukan atau kata sandi salah. Silakan periksa kembali atau daftar akun baru.'
+      'Akun tidak ditemukan atau kata sandi salah. Silakan periksa kembali email/username dan kata sandi Anda.'
     );
     setIsLoading(false);
   };
@@ -139,27 +128,26 @@ export function LoginForm() {
           </div>
         )}
 
-        {/* Email Input */}
         <div>
           <label className="block text-xs font-semibold text-purple-300 mb-1.5 uppercase tracking-wider">
-            Alamat Email
+            Email atau Username
           </label>
           <div className="relative">
             <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-purple-400/60">
               <Mail size={18} />
             </div>
             <input
-              type="email"
+              type="text"
               required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="nama@email.com"
+              autoComplete="username"
+              value={identifier}
+              onChange={(e) => setIdentifier(e.target.value)}
+              placeholder="nama@email.com atau username"
               className="w-full pl-10 pr-4 py-2.5 bg-[#120f1f] border border-purple-500/25 rounded-xl text-white placeholder:text-purple-300/40 text-sm focus:outline-none focus:border-[#8b5cf6] focus:ring-1 focus:ring-[#8b5cf6] transition"
             />
           </div>
         </div>
 
-        {/* Password Input */}
         <div>
           <label className="block text-xs font-semibold text-purple-300 mb-1.5 uppercase tracking-wider">
             Kata Sandi
@@ -171,6 +159,7 @@ export function LoginForm() {
             <input
               type={showPassword ? 'text' : 'password'}
               required
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="••••••••"
@@ -186,7 +175,6 @@ export function LoginForm() {
           </div>
         </div>
 
-        {/* Remember Me */}
         <div className="flex items-center justify-between text-xs text-purple-300/70 pt-1">
           <label className="flex items-center gap-2 cursor-pointer select-none">
             <input
@@ -199,7 +187,6 @@ export function LoginForm() {
           </label>
         </div>
 
-        {/* Submit Button */}
         <button
           type="submit"
           disabled={isLoading}
